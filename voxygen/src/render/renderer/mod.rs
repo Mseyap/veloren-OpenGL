@@ -217,6 +217,15 @@ impl Renderer {
                 "dx12" => Some(wgpu::Backends::DX12),
                 "primary" => Some(wgpu::Backends::PRIMARY),
                 "opengl" | "gl" => Some(wgpu::Backends::GL),
+                // wgpu has no Direct3D 11 backend. Any GPU with a DX11 driver almost always
+                // has an OpenGL 3.3 driver too, so route the request there.
+                "dx11" | "d3d11" => {
+                    warn!(
+                        "wgpu has no DX11 backend; using the OpenGL backend for WGPU_BACKEND={}",
+                        backend
+                    );
+                    Some(wgpu::Backends::GL)
+                },
                 "secondary" => Some(wgpu::Backends::SECONDARY),
                 "all" => Some(wgpu::Backends::all()),
                 _ => None,
@@ -294,6 +303,17 @@ impl Renderer {
             max_push_constant_size: 64,
             ..Default::default()
         };
+        // Older GPUs (and old OpenGL drivers) can report limits below wgpu's defaults,
+        // which makes device creation fail outright. If that happens, retry asking for
+        // exactly what the adapter reports instead (apart from the dimensions we
+        // deliberately don't need).
+        let fallback_limits = wgpu::Limits {
+            max_texture_dimension_1d: 0,
+            max_texture_dimension_2d: supported_limits.max_texture_dimension_2d.min(8192),
+            max_texture_dimension_3d: 0,
+            max_push_constant_size: supported_limits.max_push_constant_size.min(64),
+            ..supported_limits.clone()
+        };
 
         #[cfg(any())] // Add this back when tracing is added back to `wgpu`
         let trace = if let Some(v) = std::env::var_os("WGPU_TRACE_DIR") {
@@ -323,13 +343,13 @@ impl Renderer {
             wgpu::Trace::Off
         };
 
-        let (device, queue) =
-            runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                // TODO
-                label: None,
-                required_features: wgpu::Features::DEPTH_CLIP_CONTROL
-                    | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
-                    | wgpu::Features::PUSH_CONSTANTS
+        let required_features = wgpu::Features::PUSH_CONSTANTS
+                    // Not available on some older GPUs / drivers (e.g. OpenGL without
+                    // depth clamp or border clamp), so only enable them when present and
+                    // fall back where they are used.
+                    | (adapter.features()
+                        & (wgpu::Features::DEPTH_CLIP_CONTROL
+                            | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER))
                     // Only used for `ExperimentalShader::Wireframe`, so don't gate all builds on
                     // its presence.
                     | if ExperimentalShader::Wireframe.is_supported() {
@@ -337,12 +357,34 @@ impl Renderer {
                     } else {
                         wgpu::Features::empty()
                     }
-                    | (adapter.features() & wgpu_profiler::GpuProfiler::ALL_WGPU_TIMER_FEATURES),
+                    | (adapter.features() & wgpu_profiler::GpuProfiler::ALL_WGPU_TIMER_FEATURES);
+
+        let request_device = |required_limits: wgpu::Limits| {
+            runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                // TODO
+                label: None,
+                required_features,
                 required_limits,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
-            }))?;
+            }))
+        };
+        let (device, queue) = match request_device(required_limits) {
+            Ok(device_and_queue) => device_and_queue,
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "Could not create a device with the usual limits; retrying with the limits \
+                     this adapter reports (some rendering features may not work correctly)"
+                );
+                request_device(fallback_limits)?
+            },
+        };
+
+        // Turn off render modes this device can't do correctly (e.g. shadow maps
+        // without depth clamping).
+        pipeline_modes.remove_unsupported_by_device(device.features());
 
         // Set error handler for wgpu errors
         // This is better for use than their default because it includes the error in
@@ -660,6 +702,26 @@ impl Renderer {
     /// Get the graphics backend being used.
     pub fn graphics_backend(&self) -> wgpu::Backend { self.graphics_backend }
 
+    /// The address mode to use where a sampler wants clamp-to-border.
+    ///
+    /// Some older GPUs / drivers can't do border clamping; there we fall back
+    /// to clamping to the edge texel. Callers must not set a border colour in
+    /// that case (see [`Self::supports_border_clamp`]).
+    pub fn clamp_to_border_mode(&self) -> wgpu::AddressMode {
+        if self.supports_border_clamp() {
+            wgpu::AddressMode::ClampToBorder
+        } else {
+            wgpu::AddressMode::ClampToEdge
+        }
+    }
+
+    /// Whether this device supports clamp-to-border sampling.
+    pub fn supports_border_clamp(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER)
+    }
+
     /// Check the status of the intial pipeline creation
     /// Returns `None` if complete
     /// Returns `Some((total, complete))` if in progress
@@ -686,6 +748,7 @@ impl Renderer {
     pub fn set_render_mode(&mut self, mode: RenderMode) -> Result<(), RenderError> {
         let (mut pipeline_modes, other_modes) = mode.split();
         pipeline_modes.remove_unsupported();
+        pipeline_modes.remove_unsupported_by_device(self.device.features());
 
         if self.other_modes != other_modes {
             self.other_modes = other_modes;

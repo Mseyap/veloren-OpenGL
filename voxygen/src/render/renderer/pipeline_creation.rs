@@ -964,13 +964,14 @@ pub(super) fn initial_create_pipelines(
     let send_pool = Arc::clone(&pool);
     // Track pipeline creation progress
     let progress = Arc::new(Progress::new());
-    let (pipeline_send, pipeline_recv) = crossbeam_channel::bounded(0);
+    // Capacity of 1 so that the compile job can finish and send its result
+    // without waiting for the receiver (needed when we block on it below).
+    let (pipeline_send, pipeline_recv) = crossbeam_channel::bounded(1);
     let pipeline_creation = PipelineCreation {
         progress: Arc::clone(&progress),
         recv: pipeline_recv,
     };
-    // Start background compilation
-    pool.spawn(move || {
+    let compile = move || {
         let pool = &*send_pool;
 
         let needs = PipelineNeeds {
@@ -990,7 +991,20 @@ pub(super) fn initial_create_pipelines(
         };
 
         pipeline_send.send(pipelines).expect("Channel disconnected");
-    });
+    };
+
+    if is_opengl {
+        // The OpenGL backend serializes all device calls behind a single context lock
+        // that panics if it can't be taken within a short timeout. A background compile
+        // thread can hold that lock for long stretches (slow drivers link programs
+        // lazily), starving the main thread's own device calls (creating samplers,
+        // buffers, textures, ...) until it hits the timeout. So on OpenGL, finish
+        // compiling before returning and leave the main thread nothing to race with.
+        pool.install(compile);
+    } else {
+        // Start background compilation
+        pool.spawn(compile);
+    }
 
     Ok((interface_pipelines, pipeline_creation))
 }
@@ -1033,13 +1047,14 @@ pub(super) fn recreate_pipelines(
     let send_pool = Arc::clone(&pool);
     // Track pipeline creation progress
     let progress = Arc::new(Progress::new());
-    let (result_send, result_recv) = crossbeam_channel::bounded(0);
+    // Capacity of 1 so that the compile job can finish and send its result
+    // without waiting for the receiver (needed when we block on it below).
+    let (result_send, result_recv) = crossbeam_channel::bounded(1);
     let pipeline_creation = PipelineCreation {
         progress: Arc::clone(&progress),
         recv: result_recv,
     };
-    // Start background compilation
-    pool.spawn(move || {
+    let compile = move || {
         let pool = &*send_pool;
 
         // Create tasks upfront so the total counter will be accurate
@@ -1098,7 +1113,20 @@ pub(super) fn recreate_pipelines(
                 layouts.postprocess,
             )))
             .expect("Channel disconnected");
-    });
+    };
+
+    if is_opengl {
+        // See `initial_create_pipelines`: on OpenGL every device call goes through one
+        // context lock that panics if it can't be taken within a short timeout. Compiling
+        // in the background while the main thread keeps rendering (writing buffers,
+        // creating textures, ...) starves the main thread of that lock, which crashed the
+        // game after changing a graphics setting in-game. Block until the new pipelines
+        // are built instead; the game freezes for a few seconds but doesn't panic.
+        pool.install(compile);
+    } else {
+        // Start background compilation
+        pool.spawn(compile);
+    }
 
     pipeline_creation
 }
